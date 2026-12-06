@@ -354,7 +354,8 @@ class CConstVerusSolutionVector
 
         static uint32_t Version(const std::vector<unsigned char> &vch)
         {
-            if (activationHeight.ActiveVersion(0x7fffffff) > 0)
+            if (vch.size() >= sizeof(CPBaaSSolutionDescriptor) &&
+                activationHeight.ActiveVersion(0x7fffffff) > 0)
             {
                 return CPBaaSSolutionDescriptor(vch).version;
             }
@@ -389,8 +390,17 @@ class CConstVerusSolutionVector
             d.SetVectorBase(vch);
         }
 
+        static uint32_t ReservedTail(const std::vector<unsigned char> &vch)
+        {
+            return ((HEADER_BASESIZE - 3) + (vch.size() < 253 ? 1 : 3) + vch.size()) % 32;
+        }
+
         static CPBaaSSolutionDescriptor GetDescriptor(const std::vector<unsigned char> &vch)
         {
+            if (vch.size() < sizeof(CPBaaSSolutionDescriptor))
+            {
+                return CPBaaSSolutionDescriptor();
+            }
             return CPBaaSSolutionDescriptor(vch);
         }
 
@@ -457,6 +467,37 @@ class CConstVerusSolutionVector
             return GetDescriptor(vch).numPBaaSHeaders * sizeof(CPBaaSBlockHeader) + OVERHEAD_SIZE;
         }
 
+        static bool IsDescriptorValid(const std::vector<unsigned char> &vch)
+        {
+            if (vch.size() < OVERHEAD_SIZE || vch.size() > UINT16_MAX)
+            {
+                return false;
+            }
+
+            auto descr = GetDescriptor(vch);
+
+            // trailing partial 32 byte chunk is reserved for the VerusHash 2.x scratch pad
+            // and is never available for solution content
+            uint32_t reservedTail = ReservedTail(vch);
+
+            if (reservedTail < 1 || reservedTail > 16)
+            {
+                return false;
+            }
+
+            // headers must fit with the tail reserved -- computed directly from vch.size(),
+            // NOT via ExtraDataLen, which already assumes the header count is good
+            uint64_t headerBytes = (uint64_t)descr.numPBaaSHeaders * sizeof(CPBaaSBlockHeader);
+            if ((uint64_t)OVERHEAD_SIZE + headerBytes + reservedTail > vch.size())
+            {
+                return false;
+            }
+
+            // header count now known good, so ExtraDataLen is meaningful -- and this is exactly
+            // the bound SetExtraData enforces on the way in
+            return descr.extraDataSize <= ExtraDataLen(vch, true);
+        }
+
         static uint32_t ExtraDataLen(const std::vector<unsigned char> &vch, bool allowPBaaSHeader=false)
         {
             int len;
@@ -468,7 +509,7 @@ class CConstVerusSolutionVector
             else
             {
                 // calculate number of bytes, minus the OVERHEAD_SIZE byte version and extra nonce at the end of the solution
-                len = (vch.size() - ((HEADER_BASESIZE + vch.size()) % 32 + HeadersOverheadSize(vch)));
+                len = (vch.size() - (ReservedTail(vch) + HeadersOverheadSize(vch)));
             }
 
             return len < 0 ? 0 : (uint32_t)len;

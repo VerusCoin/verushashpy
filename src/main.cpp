@@ -142,7 +142,7 @@ PYBIND11_MODULE(verushash, m) {
     )pbdoc");
 
     m.def("verushash_v2b2", &verushash_v2b2, R"pbdoc(
-        VerusHash V2b2, return 32 bytes as bytes result
+        Hash a serialized Verus block header using its solution version (through v2.3). Returns 32 raw bytes.
     )pbdoc");
 
 #ifdef VERSION_INFO

@@ -1,0 +1,2 @@
+recursive-include src *.h
+include tests/*_vectors.json tests/mainnet_headers.json tests/post_activation_blocks.json

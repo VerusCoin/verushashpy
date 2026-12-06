@@ -2,13 +2,19 @@ from setuptools import setup, Extension
 from setuptools.command.build_ext import build_ext
 import os
 import platform
-import requests
+import shutil
+import tarfile
+import tempfile
+import zipfile
+from pathlib import Path
+from urllib.request import urlopen
 import setuptools
 import sys
 from subprocess import check_call
 from hashlib import sha256
 
-__version__ = '0.0.4'
+__version__ = '0.0.5'
+SODIUM_VERSION = '1.0.22'
 
 
 class get_pybind_include(object):
@@ -34,54 +40,50 @@ def verify_sha256sum(file_path, expected_sha256):
     return file_hash.hexdigest() == expected_sha256
 
 
-def build_libsodium():
-    libsodium_version = '1.0.18'
-    install_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "src")
+def fetch_archive(directory, filename, expected_sha256):
+    archive = directory / filename
+    if archive.is_file() and verify_sha256sum(archive, expected_sha256):
+        return archive
+    url = f'https://github.com/jedisct1/libsodium/releases/download/{SODIUM_VERSION}-RELEASE/{filename}'
+    with tempfile.NamedTemporaryFile(dir=directory, delete=False) as tmp:
+        partial = Path(tmp.name)
+    try:
+        with urlopen(url, timeout=60) as response, partial.open('wb') as output:
+            shutil.copyfileobj(response, output)
+        if not verify_sha256sum(partial, expected_sha256):
+            raise ValueError(f'SHA-256 mismatch for {url}, expected {expected_sha256}')
+        partial.replace(archive)
+        return archive
+    finally:
+        if partial.exists():
+            partial.unlink()
+
+
+def build_libsodium(directory):
+    directory.mkdir(parents=True, exist_ok=True)
     if platform.system() == "Windows":
-        import zipfile
-        # Download precompiled libsodium for Windows
-        libsodium_url = f'https://download.libsodium.org/libsodium/releases/libsodium-{libsodium_version}-stable-msvc.zip'
-        file_path = f'libsodium-{libsodium_version}-stable-msvc.zip'
-        expected_sha256 = 'c1d48d85c9361e350931ffe5067559cd7405a697c655d26955fb568d1084a5f4'
-        # Download libsodium
-        response = requests.get(libsodium_url, stream=True)
-        # Verify the sha256sum
-        if not verify_sha256sum(file_path, expected_sha256):
-            print("ERROR: The download's sha256sum does not match the expected one.")
-            return
-        with open(file_path, 'wb') as f:
-            f.write(response.content)
-        # Extract the zip file
-        with zipfile.ZipFile(file_path, 'r') as zip_ref:
-            zip_ref.extractall()
-        # todo : set or detect msvc version
-        libsodium_lib = ""
-        return libsodium_lib
-    else:
-        import tarfile
-        libsodium_url = f'https://download.libsodium.org/libsodium/releases/libsodium-{libsodium_version}.tar.gz'
-        expected_sha256 = '6f504490b342a4f8a4c4a02fc9b866cbef8622d5df4e5452b46be121e46636c1'
-        file_path = f'libsodium-{libsodium_version}.tar.gz'
-        # Download libsodium
-        response = requests.get(libsodium_url, stream=True)
-        with open(file_path, 'wb') as f:
-            f.write(response.content)
-        # Verify the sha256sum
-        if not verify_sha256sum(file_path, expected_sha256):
-            print("ERROR: The download's sha256sum does not match the expected one.")
-            return
-        # Extract the tar.gz file
-        with tarfile.open(file_path, 'r:gz') as tar:
-            tar.extractall()
-        # Change the directory to the extracted libsodium directory
-        os.chdir(f'libsodium-{libsodium_version}')
-        # Run the configure script with the desired flags and then make and make install
-        check_call(['./configure','--disable-static' ,'--enable-shared', f'--prefix={install_dir}'])
-        check_call(['make'])
-        check_call(['make', 'install'])
-        os.chdir(os.path.dirname(__file__))
-        libsodium_lib = os.path.join(install_dir, "lib")
-        return libsodium_lib
+        archive = fetch_archive(directory, f'libsodium-{SODIUM_VERSION}-msvc.zip',
+                                '3e03a726fac4bc09cb61d8f29d658ef7a5eca0811de59082130414f7ca2e4279')
+        with zipfile.ZipFile(archive) as bundle:
+            bundle.extractall(directory)
+        arch = 'x64' if sys.maxsize > 2**32 else 'Win32'
+        libraries = sorted(directory.glob(f'**/{arch}/Release/v*/static/libsodium.lib'))
+        if not libraries:
+            raise RuntimeError(f'Missing {arch} static library in {archive.name}')
+        include = next(directory.rglob('sodium.h')).parent
+        return include, libraries[-1]
+
+    archive = fetch_archive(directory, f'libsodium-{SODIUM_VERSION}.tar.gz',
+                            'adbdd8f16149e81ac6078a03aca6fc03b592b89ef7b5ed83841c086191be3349')
+    with tarfile.open(archive) as bundle:
+        bundle.extractall(directory)
+    source = directory / f'libsodium-{SODIUM_VERSION}'
+    prefix = directory / 'install'
+    check_call(['./configure', '--enable-static', '--disable-shared', '--with-pic',
+                f'--prefix={prefix}'], cwd=source)
+    check_call(['make'], cwd=source)
+    check_call(['make', 'install'], cwd=source)
+    return prefix / 'include', prefix / 'lib' / 'libsodium.a'
 
 
 ext_modules = [
@@ -110,8 +112,6 @@ ext_modules = [
             'src/include',
             'src',
         ],
-        libraries=['sodium'],
-        library_dirs=[build_libsodium()],
         define_macros=[('VERSION_INFO', __version__)],
     ),
 ]
@@ -161,6 +161,7 @@ class BuildExt(build_ext):
                  '-fexceptions',
                  '-O3',
                  '-march=native',
+                 '-fno-strict-aliasing',
                  '-Wno-reorder',
                  '-g'],
     }
@@ -175,7 +176,8 @@ class BuildExt(build_ext):
         l_opts['unix'] += darwin_opts
 
     def build_extensions(self):
-        if '-Wstrict-prototypes' in self.compiler.compiler_so:
+        include, library = build_libsodium(Path(self.build_temp).resolve() / f'sodium-{SODIUM_VERSION}')
+        if '-Wstrict-prototypes' in getattr(self.compiler, 'compiler_so', []):
             self.compiler.compiler_so.remove('-Wstrict-prototypes')
         ct = self.compiler.compiler_type
         opts = self.c_opts.get(ct, [])
@@ -186,6 +188,11 @@ class BuildExt(build_ext):
                 opts.append('-fvisibility=hidden')
         for ext in self.extensions:
             ext.define_macros = [('VERSION_INFO', '"{}"'.format(self.distribution.get_version()))]
+            ext.include_dirs.insert(0, str(include))
+            ext.extra_objects.append(str(library))
+            ext.depends.append(str(library))
+            if ct == 'msvc':
+                ext.define_macros.append(('SODIUM_STATIC', '1'))
             ext.extra_compile_args = opts
             ext.extra_link_args = link_opts
         build_ext.build_extensions(self)
@@ -198,9 +205,8 @@ setup(
     author_email='',
     url='https://github.com/miketout/verushashpy',
     description='Native Verus Hash module for Python',
-    long_description='A Verus Hash module supporting VerusHash 1.0 - 2.2, written in C++',
+    long_description='A Verus Hash module supporting VerusHash 1.0 - 2.3, written in C++',
     ext_modules=ext_modules,
-    setup_requires=['pybind11>=2.5'],
     cmdclass={'build_ext': BuildExt},
     zip_safe=False,
 )
